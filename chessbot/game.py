@@ -72,6 +72,8 @@ class GameSession:
         self.white_at_bottom = True
         self._depth_control = 32
         self._stopped = False
+        self._force_resync = False
+        self._last_board: chess.Board | None = None
 
     def stop(self) -> None:
         self._stopped = True
@@ -135,6 +137,10 @@ class GameSession:
             return
         self.log(f"Board region: {self.region}")
         board, self.white_at_bottom = self.read_position()
+        if self._last_board is not None:
+            # Reanudación tras un error: conservar el turno de la partida en curso
+            # en vez de volver a suponer "es mi turno".
+            board = self._adopt_resync(self._last_board, board, force=True)
         our_color = chess.WHITE if self.white_at_bottom else chess.BLACK
         self.log(f"Playing {chess.COLOR_NAMES[our_color]}; position: {board.fen()}")
         if self.on_position_update:
@@ -142,10 +148,19 @@ class GameSession:
         old = self._grab_gray()
         total_moves = 0
         while not board.is_game_over() and not self._stopped:
+            self._last_board = board
             if board.turn == our_color:
                 move, top_moves, eval_score, eval_text = self._choose_move(board, total_moves)
-                if self._stopped or not move:
+                if self._stopped:
                     break
+                if not move:
+                    # Posición inválida/ilegible: releer en vez de cortar la sesión.
+                    time.sleep(0.5)
+                    board = self._adopt_resync(board, self._safe_resync(board), force=True)
+                    old = self._grab_gray()
+                    if self.on_position_update:
+                        self.on_position_update(board, self.white_at_bottom)
+                    continue
                 if self.mode == "play":
                     old = self._execute_move(move)
                     board.push(chess.Move.from_uci(move))
@@ -154,49 +169,27 @@ class GameSession:
                     if self.on_position_update:
                         self.on_position_update(board, self.white_at_bottom)
                     continue
-                else:
-                    # Modo Overlay / Asistente: no hace clics, muestra sugerencia en pantalla
-                    eval_msg = f" [Eval: {eval_text}]" if eval_text else ""
-                    self.log(f"Sugerencia: {move}{eval_msg}")
-                    if self.on_suggest_move:
-                        # Pasamos la lista de jugadas y la evaluacion
-                        try:
-                            self.on_suggest_move(top_moves or move, self.white_at_bottom, self.region, eval_text, eval_score)
-                        except TypeError:
-                            self.on_suggest_move(move, self.white_at_bottom, self.region)
-                    result = self._await_opponent(board, old, expected_turn=our_color)
-                    if self.on_clear_suggestion:
-                        self.on_clear_suggestion()
-                    if self._stopped or result[0] == "stop":
-                        break
-                    if result[0] == "resync":
-                        board = self._adopt_resync(board, result[1])
-                        old = self._grab_gray()
-                        self.log(f"Re-synced position: {board.fen()}")
-                        if self.on_position_update:
-                            self.on_position_update(board, self.white_at_bottom)
-                        continue
-                    played_move, old = result[1], result[2]
-                    board.push(chess.Move.from_uci(played_move))
-                    total_moves += 1
-                    self.log(f"Move played: {played_move}")
-                    if self.on_position_update:
-                        self.on_position_update(board, self.white_at_bottom)
-                    continue
-
-            result = self._await_opponent(board, old, expected_turn=our_color)
+                # Modo Overlay / Asistente: no hace clics, muestra sugerencia en pantalla
+                self.log(f"Sugerencia: {move}")
+                if self.on_suggest_move:
+                    self.on_suggest_move(move, self.white_at_bottom, self.region)
+            result = self._await_opponent(board, old, expected_turn=board.turn)
+            if board.turn == our_color and self.on_clear_suggestion:
+                self.on_clear_suggestion()
             if self._stopped or result[0] == "stop":
                 break
             if result[0] == "resync":
-                board = self._adopt_resync(board, result[1])
+                board = self._adopt_resync(board, result[1], force=result[2])
                 old = self._grab_gray()
                 self.log(f"Re-synced position: {board.fen()}")
                 if self.on_position_update:
                     self.on_position_update(board, self.white_at_bottom)
                 continue
-            move, old = result[1], result[2]
-            board.push(chess.Move.from_uci(move))
-            self.log(f"They played {move}")
+            played, old = result[1], result[2]
+            mover = "Nosotros" if board.turn == our_color else "Rival"
+            board.push(chess.Move.from_uci(played))
+            total_moves += 1
+            self.log(f"{mover} jugó {played}")
             if self.on_position_update:
                 self.on_position_update(board, self.white_at_bottom)
         if not self._stopped:
@@ -205,47 +198,103 @@ class GameSession:
     def _grab_gray(self):
         return cv2.cvtColor(self.capturer.grab(self.region), cv2.COLOR_BGR2GRAY)
 
-    def _adopt_resync(self, current: chess.Board, resynced: chess.Board) -> chess.Board:
-        """A resync whose placement matches the current board is a false positive
-        (e.g. triggered by a frame glitch); keep the current board so its turn is
-        preserved instead of blindly overwriting it with the resynced one."""
-        if resynced.board_fen() == current.board_fen():
+    def request_resync(self) -> None:
+        """Pedido externo (hotkey F7) de releer el tablero completo, thread-safe."""
+        self._force_resync = True
+
+    def _safe_resync(self, board: chess.Board) -> chess.Board | None:
+        """Relee la pantalla sin lanzar excepciones: None si no se pudo leer."""
+        try:
+            return self._resync(expected_turn=board.turn)
+        except (RuntimeError, ValueError) as exc:
+            self.log(f"Re-sync fallido: {exc} — se mantiene la posición actual.")
+            return None
+
+    def _adopt_resync(self, current: chess.Board, resynced: chess.Board | None, force: bool = False) -> chess.Board:
+        """Decide qué hacer con una relectura de pantalla.
+
+        Antes se adoptaba la posición leída con el turno siempre a nuestro favor,
+        así que una lectura en medio del turno rival hacía sugerir jugadas cuando
+        el rival todavía no había movido. Ahora:
+          1. Igual a la actual             -> falso positivo, no cambia nada.
+          2. Explicable con 1 jugada legal -> se juega esa jugada (el turno pasa solo).
+          3. Explicable con 2 jugadas      -> se juegan ambas (tu jugada + la del rival).
+          4. Diferencia chica sin jugada legal -> casi seguro un error de lectura: se ignora.
+          5. Diferencia grande (otra partida / se perdió el hilo) -> se adopta la lectura
+             conservando el turno actual y validando que la posición sea legal.
+        """
+        if resynced is None:
             return current
-        return resynced
+        target = resynced.board_fen()
+        if target == current.board_fen():
+            return current
+
+        for m1 in list(current.legal_moves):
+            b1 = current.copy(stack=True)
+            b1.push(m1)
+            if b1.board_fen() == target:
+                self.log(f"Re-sync: jugada detectada {m1.uci()}")
+                return b1
+        for m1 in list(current.legal_moves):
+            b1 = current.copy(stack=True)
+            b1.push(m1)
+            for m2 in list(b1.legal_moves):
+                b1.push(m2)
+                if b1.board_fen() == target:
+                    self.log(f"Re-sync: jugadas detectadas {m1.uci()} {m2.uci()}")
+                    return b1
+                b1.pop()
+
+        diff = sum(
+            1 for sq in chess.SQUARES if current.piece_at(sq) != resynced.piece_at(sq)
+        )
+        if diff <= 3 and not force:
+            self.log(f"Re-sync ignorado: {diff} casilla(s) distintas sin jugada legal (probable error de lectura).")
+            return current
+
+        adopted = resynced.copy(stack=False)
+        adopted.turn = chess.WHITE if target == chess.STARTING_BOARD_FEN else current.turn
+        if not adopted.is_valid():
+            adopted.turn = not adopted.turn
+            if not adopted.is_valid():
+                self.log("Re-sync descartado: la posición leída es imposible.")
+                return current
+        return adopted
 
     def _choose_move(self, board: chess.Board, total_moves: int) -> tuple[str, list[str], float, str]:
         chosen_t = sample_timing(self.timing_window) if self.timing_mode else 0.0
         start_ts = time.time()
+        if not board.is_valid():
+            # Una posición imposible (rey en jaque del bando que no mueve, etc.)
+            # puede tumbar a Stockfish: mejor no enviarla y releer la pantalla.
+            self.log(f"Posición inválida, no se consulta al motor: {board.fen()}")
+            return "", [], 0.0, ""
         move = self.book.probe(board) if self.book else None
         top_moves: list[str] = [move] if move else []
         eval_score: float = 0.0
         eval_text: str = ""
 
         if move is None:
-            try:
-                if hasattr(self.engine, "analyse_top_moves"):
-                    limit_depth = self.depth if self.depth_mode else None
-                    limit_time = chosen_t if self.timing_mode in ("engine", "both") else self.move_time
-                    top_moves, eval_score, eval_text = self.engine.analyse_top_moves(
-                        board, depth=limit_depth, move_time=limit_time, multipv=3
-                    )
-                    move = top_moves[0] if top_moves else ""
-                    if self.depth_mode:
-                        self._maybe_deepen(board)
-                else:
+            for attempt in range(2):
+                try:
                     if self.depth_mode:
                         move = self.engine.best_move(board, depth=self.depth)
                         self._maybe_deepen(board)
+                    elif self.timing_mode in ("engine", "both"):
+                        move = self.engine.best_move(board, move_time=chosen_t)
                     else:
-                        if self.timing_mode in ("engine", "both"):
-                            move = self.engine.best_move(board, move_time=chosen_t)
-                        else:
-                            move = self.engine.best_move(board, move_time=self.move_time)
-                    top_moves = [move] if move else []
-            except Exception as exc:
-                self.log(f"Error en el motor UCI: {exc} — deteniendo sesión.")
-                self._stopped = True
-                return "", [], 0.0, ""
+                        move = self.engine.best_move(board, move_time=self.move_time)
+                    break
+                except Exception as exc:
+                    if attempt == 0 and hasattr(self.engine, "restart"):
+                        self.log(f"Error en el motor UCI: {exc} — reiniciando Stockfish...")
+                        try:
+                            self.engine.restart()
+                            continue
+                        except Exception as exc2:
+                            exc = exc2
+                    raise RuntimeError(f"el motor UCI falló: {exc}") from exc
+            top_moves = [move] if move else []
         if self.timing_mode in ("delay", "both"):
             remaining = chosen_t - (time.time() - start_ts)
             if remaining > 0:
@@ -279,6 +328,9 @@ class GameSession:
         checks_since_recognizer = 0
         while not self._stopped:
             time.sleep(0.01)
+            if self._force_resync:
+                self._force_resync = False
+                return ("resync", self._safe_resync(board), True)
             new = self._grab_gray()
             if move_detect.board_changed(old, new):
                 break
@@ -292,11 +344,7 @@ class GameSession:
                 if float(confidence.min()) >= self.confidence_floor and grid != board_to_grid(
                     board, self.white_at_bottom
                 ):
-                    try:
-                        return ("resync", self._resync(expected_turn=expected_turn))
-                    except RuntimeError as exc:
-                        self.log(f"Re-sync fallido permanente: {exc} — continuando...")
-                        return ("stop", None, None)
+                    return ("resync", self._safe_resync(board), False)
         if self._stopped:
             return ("stop", None, None)
         stable_misses = 0
@@ -311,11 +359,7 @@ class GameSession:
                 return ("move", moves[0], current)
             stable_misses += 1
             if stable_misses > 40:
-                try:
-                    return ("resync", self._resync(expected_turn=expected_turn))
-                except RuntimeError as exc:
-                    self.log(f"Re-sync fallido permanente: {exc} — deteniendo sesión.")
-                    return ("stop", None, None)
+                return ("resync", self._safe_resync(board), False)
         return ("stop", None, None)
 
     RESYNC_SOFT_FLOOR = 0.70
@@ -323,16 +367,26 @@ class GameSession:
     def _resync(self, attempts: int = 30, wait: float = 0.5, expected_turn: chess.Color | None = None) -> chess.Board:
         our_color = expected_turn if expected_turn is not None else (chess.WHITE if self.white_at_bottom else chess.BLACK)
         best: tuple[float, chess.Board] | None = None
+        last_grid = None
         for _ in range(attempts):
+            if self._stopped:
+                raise RuntimeError("sesión detenida")
             img = self.capturer.grab(self.region)
             grid, confidence = self.recognizer.classify_squares(img)
             min_conf = float(confidence.min())
             if min_conf >= self.confidence_floor:
-                try:
-                    return grid_to_board(grid, self.white_at_bottom, our_color)
-                except ValueError as exc:
-                    self.log(f"Re-sync attempt failed: {exc}")
+                # Exigir dos lecturas idénticas seguidas: evita adoptar un cuadro
+                # tomado a mitad de una animación de pieza.
+                if grid == last_grid:
+                    try:
+                        return grid_to_board(grid, self.white_at_bottom, our_color)
+                    except ValueError as exc:
+                        self.log(f"Re-sync attempt failed: {exc}")
+                last_grid = grid
+                time.sleep(0.15)
+                continue
             else:
+                last_grid = None
                 self.log(f"Re-sync attempt failed: confidence {min_conf:.2f} below floor")
                 if min_conf >= self.RESYNC_SOFT_FLOOR and (best is None or min_conf > best[0]):
                     try:

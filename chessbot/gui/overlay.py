@@ -74,8 +74,6 @@ class ChessOverlay(QWidget):
         self.show_squares: bool = True
         self.show_badge: bool = True
         self.show_board_border: bool = True
-        self.show_eval_bar: bool = True
-        self.show_multipv: bool = True
         self.theme: str = "green"  # 'green', 'blue', 'gold', 'neon'
 
         self._click_through_set = False
@@ -164,20 +162,12 @@ class ChessOverlay(QWidget):
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRoundedRect(board_rect, 8, 8)
 
-            # Dibujar barra de evaluación (Eval Bar) a la izquierda del tablero
-            if self.show_eval_bar and self.eval_str:
-                self._draw_eval_bar(painter, bx, by, bh)
-
-        # 2. Si no hay jugadas sugeridas, terminar aquí
+        # 2. Si no hay jugada sugerida, terminar aquí
         if not self.current_moves:
             return
 
-        moves_to_draw = self.current_moves[:3] if self.show_multipv else self.current_moves[:1]
+        moves_to_draw = self.current_moves[:1]
 
-        # Paleta de colores para Top 1, Top 2 y Top 3
-        # Rank 0 (Mejor jugada): Verde esmeralda brillante
-        # Rank 1 (Segunda jugada): Azul eléctrico
-        # Rank 2 (Tercera jugada): Amarillo/Ámbar
         rank_styles = [
             {
                 "arrow": QColor(34, 197, 94, 235),
@@ -186,24 +176,9 @@ class ChessOverlay(QWidget):
                 "to_bg": QColor(34, 197, 94, 150),
                 "to_border": QColor(22, 163, 74, 255),
             },
-            {
-                "arrow": QColor(56, 189, 248, 200),
-                "from_bg": QColor(56, 189, 248, 80),
-                "from_border": QColor(14, 165, 233, 180),
-                "to_bg": QColor(56, 189, 248, 110),
-                "to_border": QColor(2, 132, 199, 220),
-            },
-            {
-                "arrow": QColor(251, 191, 36, 190),
-                "from_bg": QColor(251, 191, 36, 70),
-                "from_border": QColor(217, 119, 6, 170),
-                "to_bg": QColor(251, 191, 36, 100),
-                "to_border": QColor(180, 83, 9, 200),
-            },
         ]
 
-        # Dibujar en orden inverso (Top 3 -> Top 1) para que la flecha principal quede arriba
-        for idx in reversed(range(len(moves_to_draw))):
+        for idx in range(len(moves_to_draw)):
             mv = moves_to_draw[idx]
             if len(mv) < 4:
                 continue
@@ -244,57 +219,7 @@ class ChessOverlay(QWidget):
             if self.show_badge and idx == 0:
                 promo_text = f"={promo.upper()}" if promo else ""
                 badge_text = f"{sq_from}➔{sq_to}{promo_text}"
-                if self.eval_str:
-                    badge_text += f" ({self.eval_str})"
                 self._draw_badge(painter, rect_to, badge_text, style["to_border"])
-
-    def _draw_eval_bar(self, painter: QPainter, bx: float, by: float, bh: float) -> None:
-        """Dibuja una barra de evaluación vertical estilo Lichess/Chess.com al lado del tablero."""
-        bar_w = 18.0
-        bar_x = bx - bar_w - 12.0
-        if bar_x < 5:
-            bar_x = bx + 5
-
-        bar_rect = QRectF(bar_x, by, bar_w, bh)
-
-        # Calcular porcentaje de blancas vs negras
-        # Sigmoide centrado en 0.0 (eval en peones)
-        val = self.eval_val
-        # Si estamos jugando con negras invertimos la perspectiva si es necesario o mostramos ventaja absoluta
-        # Por convención chess: positivo es ventaja blancas
-        win_chance = 1.0 / (1.0 + math.exp(-0.4 * val)) if abs(val) < 50 else (1.0 if val > 0 else 0.0)
-
-        # Altura de la porción blanca
-        white_h = bh * win_chance
-        black_h = bh - white_h
-
-        # Fondo negras (arriba si blancas abajo)
-        painter.setPen(Qt.PenStyle.NoPen)
-        if self.white_at_bottom:
-            painter.setBrush(QBrush(QColor(30, 41, 59)))
-            painter.drawRoundedRect(bar_rect, 4, 4)
-            # Porción blancas (abajo)
-            white_rect = QRectF(bar_x, by + black_h, bar_w, white_h)
-            painter.setBrush(QBrush(QColor(241, 245, 249)))
-            painter.drawRoundedRect(white_rect, 4, 4)
-        else:
-            painter.setBrush(QBrush(QColor(241, 245, 249)))
-            painter.drawRoundedRect(bar_rect, 4, 4)
-            black_rect = QRectF(bar_x, by + white_h, bar_w, black_h)
-            painter.setBrush(QBrush(QColor(30, 41, 59)))
-            painter.drawRoundedRect(black_rect, 4, 4)
-
-        # Borde exterior de la barra
-        painter.setPen(QPen(QColor(148, 163, 184, 180), 1.5))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(bar_rect, 4, 4)
-
-        # Etiqueta con el puntaje
-        font = QFont("Segoe UI", 8, QFont.Weight.Bold)
-        painter.setFont(font)
-        painter.setPen(QColor(56, 189, 248))
-        eval_lbl_rect = QRectF(bar_x - 16, by + bh + 4, bar_w + 32, 18)
-        painter.drawText(eval_lbl_rect, Qt.AlignmentFlag.AlignCenter, self.eval_str)
 
     def _draw_arrow(
         self,

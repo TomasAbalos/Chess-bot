@@ -1,6 +1,9 @@
 import os
 import shutil
 import sys
+import threading
+import time
+import traceback
 from pathlib import Path
 from typing import Optional
 
@@ -49,6 +52,28 @@ def get_base_path() -> Path:
     if getattr(sys, "frozen", False):
         return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
     return Path(__file__).resolve().parents[2]
+
+
+# --------------------------------------------------------------------------- #
+# Log de diagnóstico: %LOCALAPPDATA%\ChessAssistant\chess_assistant.log
+# --------------------------------------------------------------------------- #
+LOG_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ChessAssistant"
+LOG_FILE = LOG_DIR / "chess_assistant.log"
+_log_lock = threading.Lock()
+
+
+def write_log(msg: str) -> None:
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with _log_lock, open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}  {msg}\n")
+    except Exception:
+        pass
+
+
+def log_exception(context: str, exc: BaseException) -> None:
+    tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    write_log(f"{context}: {exc}\n{tb}")
 
 
 def find_default_engine() -> str:
@@ -116,19 +141,12 @@ class GameWorker(QThread):
         self._is_stopped = False
 
     def stop(self):
+        # Sólo se marcan las banderas: cerrar la captura/motor desde el hilo de la
+        # interfaz mientras el worker los usa podía cerrar la app de golpe.
+        # La limpieza real ocurre en el `finally` de run().
         self._is_stopped = True
         if self.session:
             self.session.stop()
-        if self.engine:
-            try:
-                self.engine.close()
-            except Exception:
-                pass
-        if self.capturer:
-            try:
-                self.capturer.close()
-            except Exception:
-                pass
 
     def run(self):
         base = get_base_path()
@@ -183,11 +201,9 @@ class GameWorker(QThread):
                 self.sig_board_detected.emit(region)
                 self.sig_status.emit(f"Tablero detectado: {region}")
 
-            def on_suggest(move, white_bottom, region, eval_text="", eval_val=0.0):
-                primary_move = move[0] if isinstance(move, list) and move else str(move)
-                self.sig_suggest_move.emit(move, white_bottom, region, eval_text, eval_val)
-                eval_tag = f" [{eval_text}]" if eval_text else ""
-                self.sig_status.emit(f"🎯 Tu turno: juega {primary_move}{eval_tag}")
+            def on_suggest(move, white_bottom, region, *_):
+                self.sig_suggest_move.emit(move, white_bottom, region, "", 0.0)
+                self.sig_status.emit(f"🎯 Tu turno: juega {move}")
 
             def on_clear():
                 self.sig_clear_suggestion.emit()
@@ -199,6 +215,7 @@ class GameWorker(QThread):
             def log_fn(*args):
                 msg = " ".join(str(a) for a in args)
                 self.sig_log.emit(msg)
+                write_log(msg)
 
             self.session = GameSession(
                 capturer=self.capturer,
@@ -220,7 +237,28 @@ class GameWorker(QThread):
             )
 
             self.sig_status.emit("🔍 Buscando tablero de ajedrez en pantalla...")
-            self.session.run()
+            # Si algo falla en medio de la partida (captura perdida, motor caído,
+            # tablero movido), la sesión se recupera sola en vez de cerrarse.
+            failures = 0
+            while not self._is_stopped:
+                try:
+                    self.session.run()
+                    break
+                except Exception as exc:
+                    if self._is_stopped:
+                        break
+                    failures += 1
+                    log_exception("Fallo en la sesión", exc)
+                    if failures > 5:
+                        raise
+                    self.sig_clear_suggestion.emit()
+                    self.sig_status.emit(f"⚠️ Problema detectado ({exc}). Reintentando... ({failures}/5)")
+                    time.sleep(1.5)
+                    self.session.region = None  # volver a ubicar el tablero
+                    try:
+                        self.engine.restart()
+                    except Exception:
+                        pass
 
             if not self._is_stopped:
                 self.sig_finished.emit("Partida finalizada.")
@@ -230,8 +268,9 @@ class GameWorker(QThread):
         except Exception as exc:
             if not self._is_stopped:
                 import traceback
+                log_exception("Error fatal en la sesión", exc)
                 detail = traceback.format_exc().strip().splitlines()[-1]
-                self.sig_error.emit(f"Error durante el juego: {exc}\n\nDetalle: {detail}")
+                self.sig_error.emit(f"Error durante el juego: {exc}\n\nDetalle: {detail}\n\nLog: {LOG_FILE}")
         finally:
             if self.engine:
                 try:
@@ -353,22 +392,13 @@ class MainWindow(QMainWindow):
         self.cb_border.setChecked(True)
         self.cb_border.toggled.connect(self._update_overlay_settings)
 
-        self.cb_eval_bar = QCheckBox("📊 Mostrar Barra de Ventaja / Evaluación")
-        self.cb_eval_bar.setChecked(True)
-        self.cb_eval_bar.toggled.connect(self._update_overlay_settings)
-
-        self.cb_multipv = QCheckBox("🥉 Mostrar Top 3 Mejores Jugadas")
-        self.cb_multipv.setChecked(True)
-        self.cb_multipv.toggled.connect(self._update_overlay_settings)
-
         self.cb_sound = QCheckBox("🔊 Sonido de Notificación al Sugerir")
         self.cb_sound.setChecked(True)
 
         # Los checkboxes se reacomodan en 1 o 2 columnas según el ancho (ver _reflow_layout)
         self._visual_layout = v_layout
         self._visual_checks = [
-            self.cb_arrow, self.cb_squares, self.cb_badge, self.cb_border,
-            self.cb_eval_bar, self.cb_multipv, self.cb_sound,
+            self.cb_arrow, self.cb_squares, self.cb_badge, self.cb_border, self.cb_sound,
         ]
         self._visual_columns = 0
 
@@ -614,8 +644,6 @@ class MainWindow(QMainWindow):
         self.overlay.show_squares = self.cb_squares.isChecked()
         self.overlay.show_badge = self.cb_badge.isChecked()
         self.overlay.show_board_border = self.cb_border.isChecked()
-        self.overlay.show_eval_bar = self.cb_eval_bar.isChecked()
-        self.overlay.show_multipv = self.cb_multipv.isChecked()
 
         idx = self.combo_theme.currentIndex()
         theme_names = ["green", "blue", "gold", "neon"]
@@ -691,29 +719,25 @@ class MainWindow(QMainWindow):
             self.overlay.set_scale(self.worker.capturer.scale)
             self.overlay.set_board_region(region)
 
-    def _on_suggest_move(self, move: str | list[str], white_at_bottom: bool, region: tuple, eval_text: str = "", eval_val: float = 0.0):
+    def _on_suggest_move(self, move, white_at_bottom: bool, region: tuple, eval_text: str = "", eval_val: float = 0.0):
+        primary = move[0] if isinstance(move, list) and move else str(move)
+        if len(primary) < 4:
+            return
         scale = self.worker.capturer.scale if (self.worker and self.worker.capturer) else 1.0
         if self.overlay:
-            self.overlay.set_suggestion(move, white_at_bottom, region, scale, eval_str=eval_text, eval_val=eval_val)
+            self.overlay.set_suggestion(primary, white_at_bottom, region, scale)
 
         # Reproducir sonido suave si está activado
-        if hasattr(self, "cb_sound") and self.cb_sound.isChecked():
+        if self.cb_sound.isChecked():
             try:
                 QApplication.beep()
             except Exception:
                 pass
 
-        primary = move[0] if isinstance(move, list) and move else str(move)
         origin = primary[:2].upper()
         dest = primary[2:4].upper()
         promo = f"={primary[4:].upper()}" if len(primary) > 4 else ""
-
-        eval_display = f"   |   Eval: {eval_text}" if eval_text else ""
-        if isinstance(move, list) and len(move) > 1:
-            alt_moves = ", ".join(m.upper() for m in move[1:3])
-            self.lbl_move.setText(f"🎯 Sugerencia: {origin} ➔ {dest}{promo}{eval_display}\n<span style='font-size:14px; color:#94A3B8;'>Alternativas: {alt_moves}</span>")
-        else:
-            self.lbl_move.setText(f"🎯 Sugerencia: {origin}  ➔  {dest}{promo}{eval_display}")
+        self.lbl_move.setText(f"🎯 Sugerencia: {origin}  ➔  {dest}{promo}")
         self.lbl_move.setStyleSheet("color: #38BDF8; font-weight: bold; font-size: 22px;")
 
     def _on_clear_suggestion(self):
@@ -765,10 +789,9 @@ class MainWindow(QMainWindow):
             # Recalcular / re-sincronizar tablero
             if self.worker and self.worker.isRunning() and self.worker.session:
                 self.statusBar().showMessage("Forzando re-lectura del tablero...", 3000)
-                try:
-                    self.worker.session._resync()
-                except Exception:
-                    pass
+                # Se pide al hilo del juego; llamar a _resync desde aquí usaba la
+                # captura desde dos hilos a la vez y podía cerrar la aplicación.
+                self.worker.session.request_resync()
         elif key == Qt.Key.Key_F8:
             # Iniciar o Detener sesión
             if self.worker and self.worker.isRunning():
@@ -781,7 +804,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if self.worker and self.worker.isRunning():
             self.worker.stop()
-            self.worker.wait(1500)
+            self.worker.wait(4000)
         if self.overlay:
             self.overlay.close()
         event.accept()
@@ -926,7 +949,32 @@ class MainWindow(QMainWindow):
         """)
 
 
+def _install_crash_handlers() -> None:
+    """Evita que una excepción no controlada cierre la app en silencio.
+
+    PyQt6 aborta el proceso si una excepción escapa de un slot o de paintEvent;
+    con este hook se registra en el log y la aplicación sigue funcionando.
+    """
+    import faulthandler
+
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        crash_fh = open(LOG_DIR / "crash_nativo.log", "a", encoding="utf-8")
+        faulthandler.enable(crash_fh)
+        globals()["_crash_fh"] = crash_fh  # mantener abierto
+    except Exception:
+        pass
+
+    def hook(exc_type, exc, tb):
+        write_log("Excepción no controlada:\n" + "".join(traceback.format_exception(exc_type, exc, tb)))
+
+    sys.excepthook = hook
+    threading.excepthook = lambda args: hook(args.exc_type, args.exc_value, args.exc_traceback)
+
+
 def run_gui():
+    _install_crash_handlers()
+    write_log("===== Chess Assistant iniciado =====")
     # En Windows, un AppUserModelID propio hace que la barra de tareas muestre
     # nuestro logo en lugar del icono de Python (cuando se lanza con pythonw).
     if sys.platform == "win32":

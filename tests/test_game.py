@@ -62,12 +62,12 @@ def test_read_position_midgame_uses_turn_arg():
     assert prompts == []
 
 
-def test_read_position_midgame_prompts_for_turn():
+def test_read_position_midgame_infers_turn_without_prompt():
     ref = chess.Board("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 3")
     session, prompts = make_session(board_to_grid(ref, True), confirm="b")
     board, _ = session.read_position()
-    assert board.turn == chess.BLACK
-    assert len(prompts) == 1
+    assert board.turn == chess.WHITE  # mismo número de piezas movidas por bando
+    assert prompts == []
 
 
 def test_read_position_low_confidence_asks_confirmation():
@@ -101,14 +101,22 @@ def test_locate_raises_after_attempts():
 def test_choose_move_prefers_book():
     session, _ = make_session(start_grid(True), engine=FakeEngine(["d2d4"]))
     session.book = FakeBook("e2e4")
-    assert session._choose_move(chess.Board(), total_moves=0) == "e2e4"
+    assert session._choose_move(chess.Board(), total_moves=0)[0] == "e2e4"
 
 
 def test_choose_move_uses_engine_when_book_empty():
     engine = FakeEngine(["d2d4"])
     session, _ = make_session(start_grid(True), engine=engine)
-    assert session._choose_move(chess.Board(), total_moves=0) == "d2d4"
+    assert session._choose_move(chess.Board(), total_moves=0)[0] == "d2d4"
     assert engine.calls[0]["move_time"] == 2.0
+
+
+def test_choose_move_skips_engine_on_invalid_position():
+    engine = FakeEngine(["d2d4"])
+    session, _ = make_session(start_grid(True), engine=engine)
+    board = chess.Board("4k3/8/8/8/8/8/4q3/4K3 b - - 0 1")  # blancas en jaque y mueven negras
+    assert session._choose_move(board, total_moves=0)[0] == ""
+    assert engine.calls == []
 
 
 def test_choose_move_timing_engine_mode_caps_movetime():
@@ -195,8 +203,45 @@ def test_adopt_resync_uses_resynced_board_when_placement_differs():
     resynced = chess.Board()
     resynced.push(chess.Move.from_uci("e2e4"))
     result = session._adopt_resync(current, resynced)
-    assert result is resynced
     assert result.board_fen() == resynced.board_fen()
+    # La jugada se explica con e2e4: el turno pasa a negras, no queda en blancas.
+    assert result.turn == chess.BLACK
+    assert result.peek() == chess.Move.from_uci("e2e4")
+
+
+def test_adopt_resync_two_plies_keeps_turn():
+    session, _ = make_session(start_grid(True))
+    current = chess.Board()
+    resynced = chess.Board()
+    resynced.push_uci("e2e4")
+    resynced.push_uci("e7e5")
+    result = session._adopt_resync(current, resynced)
+    assert result.board_fen() == resynced.board_fen()
+    assert result.turn == chess.WHITE
+
+
+def test_adopt_resync_ignores_small_misread():
+    """Una lectura con una pieza mal reconocida no debe cambiar el turno ni la posición."""
+    session, _ = make_session(start_grid(True))
+    current = chess.Board()
+    current.push_uci("e2e4")  # turno de negras (rival)
+    misread = current.copy()
+    misread.set_piece_at(chess.D1, chess.Piece.from_symbol("K"))  # dama leída como rey
+    misread.remove_piece_at(chess.E1)
+    result = session._adopt_resync(current, misread)
+    assert result is current
+    assert result.turn == chess.BLACK
+
+
+def test_adopt_resync_does_not_hand_turn_to_us_while_opponent_thinks():
+    """Bug reportado: sugería jugadas cuando el rival todavía no había movido."""
+    session, _ = make_session(start_grid(True))
+    current = chess.Board()
+    current.push_uci("e2e4")  # ya jugamos, ahora piensa el rival (negras)
+    resynced = current.copy()
+    resynced.turn = chess.WHITE  # relectura que asume "es mi turno"
+    result = session._adopt_resync(current, resynced)
+    assert result.turn == chess.BLACK
 
 
 # --- FIX 2 (I3): periodic recognizer check during the first _await_opponent loop ---

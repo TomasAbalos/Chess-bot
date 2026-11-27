@@ -69,14 +69,33 @@ class Book:
 
 class EngineClient:
     def __init__(self, path: str, threads: int, hash_mb: int, skill_level: int = 20):
+        self._path = path
+        self._threads = threads
+        self._hash_mb = hash_mb
+        self._skill_level = skill_level
+        self._engine = None
+        self._start()
+
+    def _start(self) -> None:
         popen_args = {}
         if sys.platform == "win32":
             popen_args["creationflags"] = subprocess.CREATE_NO_WINDOW
-        self._engine = chess.engine.SimpleEngine.popen_uci(path, **popen_args)
-        options = {"Hash": hash_mb, "Threads": threads}
+        self._engine = chess.engine.SimpleEngine.popen_uci(self._path, **popen_args)
+        options = {"Hash": self._hash_mb, "Threads": self._threads}
         if "Skill Level" in self._engine.options:
-            options["Skill Level"] = skill_level
+            options["Skill Level"] = self._skill_level
         self._engine.configure(options)
+
+    def restart(self) -> None:
+        """Relanza Stockfish si el proceso murió (p. ej. por una posición inválida)."""
+        try:
+            self._engine.quit()
+        except Exception:
+            try:
+                self._engine.close()
+            except Exception:
+                pass
+        self._start()
 
     def best_move(self, board: chess.Board, *, depth: int | None = None, move_time: float | None = None) -> str:
         if depth is not None:
