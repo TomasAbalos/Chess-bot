@@ -48,7 +48,8 @@ def find_candidate_moves(old, new, white_at_bottom: bool, board: chess.Board) ->
     starts, ends = _diff_squares(old, new, white_at_bottom)
     for start_req, end_req, uci in _CASTLES:
         if start_req <= set(starts) and end_req <= set(ends):
-            return [uci]
+            if chess.Move.from_uci(uci) in board.legal_moves:
+                return [uci]
     moves = [s + e for s in starts for e in ends]
     if len(moves) > 20:
         return []
@@ -68,16 +69,18 @@ def find_candidate_moves(old, new, white_at_bottom: bool, board: chess.Board) ->
 
 def detect_stealth_move(img, board: chess.Board, white_at_bottom: bool) -> str | None:
     """Position drifted without a frame diff being observed: compare board state to image."""
-    start, end = None, None
+    starts, ends = [], []
     for sq in chess.SQUARES:
         r, c = square_to_row_col(sq, white_at_bottom)
         img_empty = is_empty(get_square_img(r, c, img))
         if board.piece_at(sq) is not None and img_empty:
-            start = chess.square_name(sq)
-        if board.piece_at(sq) is None and not img_empty:
-            end = chess.square_name(sq)
-    if start and end:
-        move = start + end
+            starts.append(chess.square_name(sq))
+        elif board.piece_at(sq) is None and not img_empty:
+            ends.append(chess.square_name(sq))
+    if len(starts) == 1 and len(ends) == 1:
+        move = starts[0] + ends[0]
+        if chess.Move.from_uci(move + "q") in board.legal_moves:
+            return move + "q"
         if chess.Move.from_uci(move) in board.legal_moves:
             return move
     return None

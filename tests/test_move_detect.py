@@ -112,3 +112,21 @@ def test_detect_stealth_move():
     assert detect_stealth_move(img, board, True) == "e2e4"
     in_sync = render_fake_board(occupied_squares(board))
     assert detect_stealth_move(in_sync, board, True) is None
+
+
+def test_detect_stealth_move_ignores_multi_square_drift():
+    board = chess.Board()
+    after = chess.Board()
+    after.push_uci("e2e4")
+    after.push_uci("e7e5")
+    img = render_fake_board(occupied_squares(after))
+    assert detect_stealth_move(img, board, True) is None
+
+
+def test_find_candidate_moves_ignores_illegal_castling():
+    # White king on e1 and rook on h1, but castling rights are revoked and it's Black's turn
+    board = chess.Board("r3k2r/8/8/8/8/8/8/4K2R b - - 0 1")
+    old = render_fake_board(occupied_squares(board))
+    fake_castle = occupied_squares(board) - {"e1", "h1"} | {"f1", "g1"}
+    new = render_fake_board(fake_castle)
+    assert find_candidate_moves(old, new, True, board) == []

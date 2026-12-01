@@ -85,6 +85,16 @@ def test_infer_white_at_bottom():
     assert infer_white_at_bottom(lone) is True
 
 
+def test_infer_white_at_bottom_not_fooled_by_advanced_white_pawns():
+    """Jugando con negras abajo: peones blancos avanzados abajo no deben hacer creer que jugamos con blancas."""
+    grid = [["empty"] * 8 for _ in range(8)]
+    grid[7][4] = "bK"  # rey negro abajo
+    grid[0][4] = "wK"  # rey blanco arriba
+    grid[5][2] = "wP"  # peones blancos que avanzaron hacia nuestro lado
+    grid[6][3] = "wP"
+    assert infer_white_at_bottom(grid) is False
+
+
 def test_grid_to_board_rejects_missing_king():
     grid = [["empty"] * 8 for _ in range(8)]
     grid[7][4] = "wK"

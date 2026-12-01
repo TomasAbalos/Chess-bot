@@ -28,18 +28,29 @@ def screen_to_square_name(row: int, col: int, white_at_bottom: bool) -> str:
 
 
 def infer_white_at_bottom(grid: list[list[str]]) -> bool:
-    score = 0
+    """Infiere si las blancas están en la parte inferior del tablero.
+
+    Pondera por distancia al centro vertical (row - 3.5) y da mayor peso a los
+    reyes y piezas mayores que a los peones, para evitar que peones rivales
+    avanzados hacia nuestro lado inviertan la orientación.
+    """
+    score = 0.0
     for row in range(8):
+        pos = row - 3.5  # negativo arriba (0..3), positivo abajo (4..7)
         for col in range(8):
             label = grid[row][col]
             if label == "empty":
                 continue
-            bottom = row >= 4
-            if label[0] == "w":
-                score += 1 if bottom else -1
+            piece_type = label[1]
+            if piece_type == "K":
+                weight = 3.0
+            elif piece_type == "P":
+                weight = 1.0
             else:
-                score += -1 if bottom else 1
-    return score >= 0
+                weight = 1.5
+            sign = 1.0 if label[0] == "w" else -1.0
+            score += sign * weight * pos
+    return score >= 0.0
 
 
 def board_to_grid(board: chess.Board, white_at_bottom: bool) -> list[list[str]]:

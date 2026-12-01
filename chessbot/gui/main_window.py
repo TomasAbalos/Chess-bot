@@ -42,7 +42,7 @@ from ..capture import get_capturer
 from ..config import Settings, load_settings
 from ..control.mouse import Mouse
 from ..engine.uci import Book, EngineClient
-from ..game import GameSession
+from ..game import BoardNotFound, GameSession
 from ..vision.recognizer import Recognizer
 from .overlay import ChessOverlay
 
@@ -187,21 +187,27 @@ class GameWorker(QThread):
             recognizer = Recognizer(model_path=model_path)
             mouse = Mouse(scale=self.capturer.scale)
 
+            white_at_bottom_override = None
+            if self.turn_choice == "white":
+                white_at_bottom_override = True
+            elif self.turn_choice == "black":
+                white_at_bottom_override = False
+
             turn_arg = None
             if self.initial_turn == "my_turn":
                 turn_arg = "my_turn"
             elif self.initial_turn == "opponent_turn":
                 turn_arg = "opponent_turn"
-            elif self.turn_choice == "white":
-                turn_arg = chess.WHITE
-            elif self.turn_choice == "black":
-                turn_arg = chess.BLACK
+
+            last_healthy = [time.monotonic()]
 
             def on_board_det(region):
+                last_healthy[0] = time.monotonic()
                 self.sig_board_detected.emit(region)
                 self.sig_status.emit(f"Tablero detectado: {region}")
 
             def on_suggest(move, white_bottom, region, *_):
+                last_healthy[0] = time.monotonic()
                 self.sig_suggest_move.emit(move, white_bottom, region, "", 0.0)
                 self.sig_status.emit(f"🎯 Tu turno: juega {move}")
 
@@ -210,7 +216,11 @@ class GameWorker(QThread):
                 self.sig_status.emit("⏳ Esperando respuesta del rival...")
 
             def on_pos_update(board, white_bottom):
+                last_healthy[0] = time.monotonic()
                 self.sig_position_update.emit(board.fen(), white_bottom)
+
+            def on_status_msg(msg):
+                self.sig_status.emit(msg)
 
             def log_fn(*args):
                 msg = " ".join(str(a) for a in args)
@@ -227,11 +237,13 @@ class GameWorker(QThread):
                 depth=self.depth,
                 move_time=self.move_time,
                 turn_arg=turn_arg,
+                white_at_bottom=white_at_bottom_override,
                 mode=self.mode,
                 on_board_detected=on_board_det,
                 on_suggest_move=on_suggest,
                 on_clear_suggestion=on_clear,
                 on_position_update=on_pos_update,
+                on_status=on_status_msg,
                 log=log_fn,
                 confirm=lambda prompt: "w",  # default confirmation en modo GUI
             )
@@ -244,17 +256,39 @@ class GameWorker(QThread):
                 try:
                     self.session.run()
                     break
+                except BoardNotFound:
+                    if self._is_stopped:
+                        break
+                    self.sig_clear_suggestion.emit()
+                    self.sig_status.emit("🔍 Tablero no visible en pantalla — esperando que vuelva...")
+                    self.session.region = None
+                    time.sleep(1.5)
                 except Exception as exc:
                     if self._is_stopped:
                         break
+                    if time.monotonic() - last_healthy[0] > 15.0:
+                        failures = 0
                     failures += 1
                     log_exception("Fallo en la sesión", exc)
-                    if failures > 5:
+                    if failures > 8:
                         raise
                     self.sig_clear_suggestion.emit()
-                    self.sig_status.emit(f"⚠️ Problema detectado ({exc}). Reintentando... ({failures}/5)")
+                    self.sig_status.emit(f"⚠️ Problema detectado ({exc}). Reintentando... ({failures}/8)")
                     time.sleep(1.5)
                     self.session.region = None  # volver a ubicar el tablero
+                    # Si dxcam falló, cambiar a mss como respaldo estable
+                    if self.capturer and getattr(self.capturer, "name", "") == "dxcam":
+                        try:
+                            self.capturer.close()
+                        except Exception:
+                            pass
+                        try:
+                            self.capturer = get_capturer("mss")
+                            self.session.capturer = self.capturer
+                            self.session.mouse.scale = self.capturer.scale
+                            log_fn(f"Capturador cambiado a respaldo: {self.capturer.name}")
+                        except Exception as cap_exc:
+                            log_exception("No se pudo iniciar capturador de respaldo mss", cap_exc)
                     try:
                         self.engine.restart()
                     except Exception:
@@ -557,6 +591,22 @@ class MainWindow(QMainWindow):
         btn_layout.addWidget(self.btn_stop, 1)
         main_layout.addLayout(btn_layout)
 
+        # Acciones rápidas durante la partida
+        quick_layout = QHBoxLayout()
+        self.btn_resync = QPushButton("🔄 Re-sincronizar (F7)")
+        self.btn_resync.setToolTip("Relee el tablero completo desde pantalla (F7).")
+        self.btn_resync.setEnabled(False)
+        self.btn_resync.clicked.connect(self._force_resync)
+
+        self.btn_flip_turn = QPushButton("🔁 Cambiar turno (F9)")
+        self.btn_flip_turn.setToolTip("Invierte de quién es el turno si el bot está esperando al bando equivocado (F9).")
+        self.btn_flip_turn.setEnabled(False)
+        self.btn_flip_turn.clicked.connect(self._flip_turn)
+
+        quick_layout.addWidget(self.btn_resync, 1)
+        quick_layout.addWidget(self.btn_flip_turn, 1)
+        main_layout.addLayout(quick_layout)
+
         self._main_layout = main_layout
         self._header_layout = h_layout
         self._info_layout = info_layout
@@ -611,6 +661,8 @@ class MainWindow(QMainWindow):
         self._subtitle_lbl.setVisible(not compact)
         self.btn_start.setText("▶ Iniciar" if compact else "▶ Iniciar Asistente")
         self.btn_stop.setText("⏹" if compact else "⏹ Detener")
+        self.btn_resync.setText("🔄 Sync (F7)" if compact else "🔄 Re-sincronizar (F7)")
+        self.btn_flip_turn.setText("🔁 Turno (F9)" if compact else "🔁 Cambiar turno (F9)")
         self._mode_box.setTitle("" if compact else "Modo de Operación")
         self.rb_overlay.setText("🎯 Asistente (Overlay)" if compact else "🎯 Modo Asistente / Overlay (Solo sugerir)")
         self.rb_play.setText("🤖 Automático" if compact else "🤖 Modo Automático (El bot realiza los clics)")
@@ -670,6 +722,8 @@ class MainWindow(QMainWindow):
 
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
+        self.btn_resync.setEnabled(True)
+        self.btn_flip_turn.setEnabled(True)
         self.status_badge.setText("Ejecutando")
         self.status_badge.setStyleSheet("background-color: #10B981; color: white;")
         if hasattr(self, "txt_log") and self.txt_log is not None:
@@ -710,6 +764,18 @@ class MainWindow(QMainWindow):
             self.status_badge.setStyleSheet("background-color: #F59E0B; color: white;")
             self.worker.stop()
             self.btn_stop.setEnabled(False)
+            self.btn_resync.setEnabled(False)
+            self.btn_flip_turn.setEnabled(False)
+
+    def _force_resync(self):
+        if self.worker and self.worker.isRunning() and self.worker.session:
+            self.statusBar().showMessage("Forzando re-lectura del tablero...", 3000)
+            self.worker.session.request_resync()
+
+    def _flip_turn(self):
+        if self.worker and self.worker.isRunning() and self.worker.session:
+            self.statusBar().showMessage("Cambiando turno actual...", 3000)
+            self.worker.session.request_flip_turn()
 
     def _on_status(self, text: str):
         self.statusBar().showMessage(text)
@@ -760,6 +826,8 @@ class MainWindow(QMainWindow):
     def _on_finished(self, msg: str):
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
+        self.btn_resync.setEnabled(False)
+        self.btn_flip_turn.setEnabled(False)
         self.status_badge.setText("Listo")
         self.status_badge.setStyleSheet("background-color: #64748B; color: white;")
         if self.overlay:
@@ -787,11 +855,10 @@ class MainWindow(QMainWindow):
                     self.statusBar().showMessage("Overlay visible", 3000)
         elif key == Qt.Key.Key_F7:
             # Recalcular / re-sincronizar tablero
-            if self.worker and self.worker.isRunning() and self.worker.session:
-                self.statusBar().showMessage("Forzando re-lectura del tablero...", 3000)
-                # Se pide al hilo del juego; llamar a _resync desde aquí usaba la
-                # captura desde dos hilos a la vez y podía cerrar la aplicación.
-                self.worker.session.request_resync()
+            self._force_resync()
+        elif key == Qt.Key.Key_F9:
+            # Invertir turno si quedó esperando al bando equivocado
+            self._flip_turn()
         elif key == Qt.Key.Key_F8:
             # Iniciar o Detener sesión
             if self.worker and self.worker.isRunning():

@@ -46,6 +46,18 @@ def test_read_position_startpos_needs_no_prompt():
     assert prompts == []
 
 
+def test_read_position_respects_white_at_bottom_override():
+    # Aunque las piezas parezcan blancas abajo, si el usuario eligió Negras se respeta.
+    grid = [["empty"] * 8 for _ in range(8)]
+    grid[7][4] = "wK"
+    grid[0][4] = "bK"
+    session, _ = make_session(grid, turn_arg="my_turn")
+    session._white_at_bottom_override = False
+    board, white_at_bottom = session.read_position()
+    assert white_at_bottom is False
+    assert board.turn == chess.BLACK
+
+
 def test_read_position_startpos_black_perspective():
     session, _ = make_session(start_grid(False))
     board, white_at_bottom = session.read_position()
@@ -285,3 +297,148 @@ def test_await_opponent_periodic_recognizer_check_matching_grid_no_spurious_resy
     result = session._await_opponent(board, old)
     assert result[0] == "move"
     assert result[1] == "e2e4"
+
+
+def test_await_opponent_ignores_mid_drag_intermediate_square(monkeypatch):
+    """Arrastrar d2->d4 pasando brevemente por d3 no debe registrar d2d3."""
+    monkeypatch.setattr("chessbot.game.time.sleep", lambda *_: None)
+    board = chess.Board()
+    start_frame = cv2.cvtColor(render_fake_board(occupied_squares(board)), cv2.COLOR_GRAY2BGR)
+
+    mid_drag = chess.Board()
+    mid_drag.push_uci("d2d3")
+    mid_frame = cv2.cvtColor(render_fake_board(occupied_squares(mid_drag)), cv2.COLOR_GRAY2BGR)
+
+    final_board = chess.Board()
+    final_board.push_uci("d2d4")
+    final_frame = cv2.cvtColor(render_fake_board(occupied_squares(final_board)), cv2.COLOR_GRAY2BGR)
+
+    session, _ = make_session(start_grid(True))
+    session.MOVE_SETTLE_TICKS = 4
+    # 2 frames on d3 (less than settle window), then settled on d4
+    session.capturer = SequenceCapturer([mid_frame] * 2 + [final_frame] * 10)
+
+    old = cv2.cvtColor(start_frame, cv2.COLOR_BGR2GRAY)
+    result = session._await_opponent(board, old)
+    assert result[0] == "move"
+    assert result[1] == "d2d4"
+
+
+def test_adopt_resync_corrects_misdetected_last_move():
+    """Si la última jugada se registró a medio arrastre (d2d3) pero en pantalla es d2d4, se corrige."""
+    session, _ = make_session(start_grid(True))
+    current = chess.Board()
+    current.push_uci("d2d3")  # registrada por error
+
+    real = chess.Board()
+    real.push_uci("d2d4")
+
+    result = session._adopt_resync(current, real)
+    assert result.board_fen() == real.board_fen()
+    assert result.turn == chess.BLACK
+    assert result.peek() == chess.Move.from_uci("d2d4")
+
+
+def test_adopt_resync_corrects_last_move_plus_opponent_reply():
+    session, _ = make_session(start_grid(True))
+    current = chess.Board()
+    current.push_uci("d2d3")  # registrada por error
+
+    real = chess.Board()
+    real.push_uci("d2d4")
+    real.push_uci("e7e6")
+
+    result = session._adopt_resync(current, real)
+    assert result.board_fen() == real.board_fen()
+    assert result.turn == chess.WHITE
+
+
+def test_adopt_resync_heals_inverted_turn_on_opposite_side_move():
+    """Si el turno quedó invertido y el bando real mueve, el resync corrige el turno."""
+    session, _ = make_session(start_grid(True))
+    current = chess.Board()
+    current.turn = chess.BLACK  # turno invertido (en realidad movían blancas)
+
+    after_white = chess.Board()
+    after_white.push_uci("e2e4")
+
+    result = session._adopt_resync(current, after_white)
+    assert result.board_fen() == after_white.board_fen()
+    assert result.turn == chess.BLACK
+
+
+def test_adopt_resync_adopts_new_game_even_with_small_diff():
+    session, _ = make_session(start_grid(True))
+    current = chess.Board()
+    current.push_uci("e2e4")  # solo 2 casillas distintas a la posición inicial
+
+    fresh = chess.Board()
+    result = session._adopt_resync(current, fresh)
+    assert result.board_fen() == chess.STARTING_BOARD_FEN
+    assert result.turn == chess.WHITE
+
+
+def test_adopt_resync_adopts_persistent_small_diff_on_second_read():
+    session, _ = make_session(start_grid(True))
+    current = chess.Board("4k3/8/8/8/8/8/4P3/4K3 b - - 0 1")
+    drifted = chess.Board("4k3/8/8/4P3/8/8/8/4K3 b - - 0 1")  # peón en e5 (no es 1 jugada legal)
+
+    first = session._adopt_resync(current, drifted)
+    assert first is current  # 1ª lectura se ignora por prudencia
+
+    second = session._adopt_resync(current, drifted)
+    assert second.board_fen() == drifted.board_fen()  # 2ª lectura consistente se adopta
+
+
+def test_resync_flips_orientation_on_opposite_start_grid(monkeypatch):
+    """Si empieza una nueva partida con el color opuesto abajo, actualiza white_at_bottom."""
+    monkeypatch.setattr("chessbot.game.time.sleep", lambda *_: None)
+    session, _ = make_session(start_grid(True))
+    session.white_at_bottom = True
+    session.recognizer = SequenceRecognizer([(start_grid(False), 0.99)])
+
+    board = session._resync(attempts=5)
+    assert session.white_at_bottom is False
+    assert board.fen() == chess.STARTING_FEN
+
+
+def test_read_position_fixes_invalid_initial_turn():
+    # Rey blanco en jaque por torre negra: con turno de negras la posición es inválida
+    invalid_turn_board = chess.Board("8/1K2r3/P2k4/2p5/8/R7/8/8 b - - 0 1")
+    grid = board_to_grid(invalid_turn_board, True)
+    session, _ = make_session(grid, turn_arg=chess.BLACK)
+    session._white_at_bottom_override = True
+
+    board, _ = session.read_position()
+    assert board.is_valid()
+    assert board.turn == chess.WHITE
+
+
+def test_overlay_waits_for_new_game_instead_of_stopping_on_game_over(monkeypatch):
+    """En modo overlay, al terminar una partida no se apaga: espera la siguiente y sugiere."""
+    monkeypatch.setattr("chessbot.game.time.sleep", lambda *_: None)
+    # Fool's mate: game over (0-1)
+    mate = chess.Board("rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3")
+    mate_grid = board_to_grid(mate, True)
+    fresh_grid = start_grid(True)
+
+    suggestions = []
+    session, _ = make_session(mate_grid, engine=FakeEngine(["e2e4"]))
+    session.mode = "overlay"
+    session.recognizer = SequenceRecognizer(
+        [
+            (mate_grid, 0.99),  # read_position
+            (mate_grid, 0.99),  # verify game over frame 1
+            (mate_grid, 0.99),  # verify game over frame 2
+            (fresh_grid, 0.99),  # new game frame 1
+            (fresh_grid, 0.99),  # new game frame 2
+        ]
+    )
+
+    def on_suggest(move, white_bottom, region):
+        suggestions.append(move)
+        session.stop()
+
+    session.on_suggest_move = on_suggest
+    session.run()
+    assert suggestions == ["e2e4"]
