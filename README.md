@@ -4,6 +4,7 @@
 
 # ♟️ Chess Assistant & Overlay Bot
 
+[![Tests](https://github.com/TomasAbalos/Chess-bot/actions/workflows/tests.yml/badge.svg)](https://github.com/TomasAbalos/Chess-bot/actions/workflows/tests.yml)
 [![Python](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![PyQt6](https://img.shields.io/badge/GUI-PyQt6-41CD52?style=for-the-badge&logo=qt&logoColor=white)](https://riverbankcomputing.com/software/pyqt/)
 [![OpenCV](https://img.shields.io/badge/Vision-OpenCV%20%2B%20ONNX-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white)](https://opencv.org/)
@@ -25,8 +26,20 @@
 > **PROYECTO CREADO EXCLUSIVAMENTE CON FINES EDUCATIVOS Y DE ENTRETENIMIENTO.**
 >
 > Este software fue desarrollado para explorar visión artificial (detección de tableros con transformadas de Hough y clasificación de piezas por redes neuronales convolucionales), automatización y desarrollo de interfaces con PyQt6.
-> 
+>
 > **NO debe utilizarse para hacer trampas ni para obtener ventajas injustas** en partidas en línea contra jugadores reales (en plataformas como Lichess, Chess.com o similares). El uso de asistencia computacional en partidas competitivas viola los términos de servicio de dichas plataformas y perjudica a la comunidad. Úsalo con responsabilidad frente a bots, en partidas de análisis o en entornos offline.
+
+---
+
+## ✨ Aportes propios en la v2.1
+
+Este proyecto parte de la base de visión artificial y motor UCI de **OpenCV-Chess-Bot** (`7dpk`). Sobre esa arquitectura desarrollé las mejoras de la versión **v2.1**:
+
+- **Interfaz gráfica en PyQt6:** panel de control interactivo con configuración en vivo listo para escritorio.
+- **Overlay transparente en tiempo real:** dibujo no intrusivo de flechas sobre el tablero detectado.
+- **Barra de evaluación y Top 3 jugadas:** visualización continua de la ventaja de Stockfish y las 3 mejores líneas recomendadas.
+- **Atajos de teclado globales (hotkeys):** control rápido durante el análisis sin cambiar de ventana.
+- **Integración Continua (GitHub Actions):** ejecución automática de la suite de `pytest` (111 tests) con OpenCV y Stockfish.
 
 ---
 

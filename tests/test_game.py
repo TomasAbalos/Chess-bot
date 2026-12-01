@@ -76,10 +76,14 @@ def test_read_position_midgame_uses_turn_arg():
 
 def test_read_position_midgame_infers_turn_without_prompt():
     ref = chess.Board("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 0 3")
-    session, prompts = make_session(board_to_grid(ref, True), confirm="b")
+    session, prompts = make_session(board_to_grid(ref, True))
     board, _ = session.read_position()
     assert board.turn == chess.WHITE  # mismo número de piezas movidas por bando
     assert prompts == []
+
+    opp_session, _ = make_session(board_to_grid(ref, True), turn_arg="opponent_turn")
+    opp_board, _ = opp_session.read_position()
+    assert opp_board.turn == chess.BLACK
 
 
 def test_read_position_low_confidence_asks_confirmation():
@@ -89,7 +93,7 @@ def test_read_position_low_confidence_asks_confirmation():
 
 
 def test_read_position_low_confidence_names_squares():
-    session, _ = make_session(start_grid(True), confidence=0.5, confirm="y")
+    session, prompts = make_session(start_grid(True), confidence=0.5, confirm="y")
     logs = []
     session.log = lambda *a: logs.append(" ".join(str(x) for x in a))
     session.read_position()
@@ -99,7 +103,7 @@ def test_read_position_low_confidence_names_squares():
 
 
 def test_read_position_low_confidence_abort():
-    session, _ = make_session(start_grid(True), confidence=0.5, confirm="n")
+    session, prompts = make_session(start_grid(True), confidence=0.5, confirm="n")
     with pytest.raises(SystemExit):
         session.read_position()
 
@@ -113,13 +117,19 @@ def test_locate_raises_after_attempts():
 def test_choose_move_prefers_book():
     session, _ = make_session(start_grid(True), engine=FakeEngine(["d2d4"]))
     session.book = FakeBook("e2e4")
-    assert session._choose_move(chess.Board(), total_moves=0)[0] == "e2e4"
+    move, top_moves, eval_score, eval_text = session._choose_move(chess.Board(), total_moves=0)
+    assert move == "e2e4"
+    assert top_moves == ["e2e4"]
+    assert eval_score == 0.0
+    assert eval_text == ""
 
 
 def test_choose_move_uses_engine_when_book_empty():
     engine = FakeEngine(["d2d4"])
     session, _ = make_session(start_grid(True), engine=engine)
-    assert session._choose_move(chess.Board(), total_moves=0)[0] == "d2d4"
+    move, top_moves, eval_score, eval_text = session._choose_move(chess.Board(), total_moves=0)
+    assert move == "d2d4"
+    assert top_moves == ["d2d4"]
     assert engine.calls[0]["move_time"] == 2.0
 
 
